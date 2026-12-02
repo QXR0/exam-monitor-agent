@@ -32,3 +32,11 @@ build/
 
 ### VS Code ###
 .vscode/
+
+.agentscope/
+.env
+.env.*
+!.env.example
+application-local.properties
+logs/
+data/
