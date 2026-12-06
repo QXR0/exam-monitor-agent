@@ -1,0 +1,9 @@
+{
+  "request": { "method": "GET" },
+  "list": {
+    "itemSelector": "ul.notices > li",
+    "title": { "selector": "a", "read": [{ "attr": "title" }, { "text": true }] },
+    "link": { "selector": "a", "read": { "attr": "href" } },
+    "publishedDate": { "selector": "time", "read": { "text": true }, "formats": ["uuuu-MM-dd", "uuuu年M月d日"] }
+  }
+}

@@ -29,37 +29,30 @@ public final class BrowserPageTool {
              BrowserContext context = browser.newContext(contextOptions)) {
             Page page = context.newPage();
             List<Response> apiResponses = new ArrayList<>();
-            listenForApiResponses(page, apiResponses);
-            loadPage(page, url);
+            // 先开始监听，再打开网页，才能收到页面初始化时发出的请求。
+            page.onRequestFinished(request -> {
+                String type = request.resourceType();
+                if ("xhr".equals(type) || "fetch".equals(type)) {
+                    Response response = request.response();
+                    if (response != null && response.ok()) {
+                        apiResponses.add(response);
+                    }
+                }
+            });
+            Page.NavigateOptions navigation = new Page.NavigateOptions()
+                    .setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
+                    .setTimeout(25_000);
+            page.navigate(url.toString(), navigation);
+            try {
+                page.waitForLoadState(LoadState.NETWORKIDLE, new Page.WaitForLoadStateOptions().setTimeout(7_000));
+            } catch (TimeoutError busyPage) {
+                // 持续轮询的页面也能读取：等候结束后使用已经加载的内容。
+            }
 
             List<PageData> results = readFrameHtml(page);
             // 读取正文期间仍可能收到新的响应，遍历快照可以避免列表在中途变化。
             results.addAll(readJsonResponses(List.copyOf(apiResponses)));
             return results;
-        }
-    }
-
-    private static void listenForApiResponses(Page page, List<Response> responses) {
-        page.onRequestFinished(request -> {
-            String resourceType = request.resourceType();
-            if ("xhr".equals(resourceType) || "fetch".equals(resourceType)) {
-                Response response = request.response();
-                if (response != null && response.ok()) {
-                    responses.add(response);
-                }
-            }
-        });
-    }
-
-    private static void loadPage(Page page, URI url) {
-        Page.NavigateOptions navigation = new Page.NavigateOptions()
-                .setWaitUntil(WaitUntilState.DOMCONTENTLOADED)
-                .setTimeout(25_000);
-        page.navigate(url.toString(), navigation);
-        try {
-            page.waitForLoadState(LoadState.NETWORKIDLE, new Page.WaitForLoadStateOptions().setTimeout(7_000));
-        } catch (TimeoutError busyPage) {
-            // 持续轮询的页面可能一直有请求，超时后使用已经加载的内容。
         }
     }
 
