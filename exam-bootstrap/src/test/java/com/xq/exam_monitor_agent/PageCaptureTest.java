@@ -1,15 +1,12 @@
 package com.xq.exam_monitor_agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
 import com.xq.exam_monitor_agent.tool.BrowserPageTool;
-import com.xq.exam_monitor_agent.tool.CheckPageTool;
-import com.xq.exam_monitor_agent.tool.CheckPageTool.PageData;
+import com.xq.exam_monitor_agent.tool.BrowserPageTool.PageData;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -18,6 +15,7 @@ import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
 import java.util.zip.GZIPOutputStream;
+import org.jsoup.Jsoup;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -59,13 +57,10 @@ class PageCaptureTest {
         server.createContext("/api", exchange -> send(exchange, "text/plain; charset=UTF-8",
                 ("\uFEFF" + json).getBytes(StandardCharsets.UTF_8)));
 
-        String cleaned = CheckPageTool.checkPage(site.resolve("/list").toString());
-        assertTrue(cleaned.contains("<p>考试公告</p>"));
-        assertFalse(cleaned.contains("<style>"));
-        URI oldUrl = site.resolve("/old");
-        assertThrows(IOException.class, () -> CheckPageTool.checkPage(oldUrl.toString()));
-        PageData api = CheckPageTool.fetchPage(oldUrl);
-        assertTrue(api.isJson());
+        PageData page = BrowserPageTool.capture(site.resolve("/list")).getFirst();
+        assertEquals("考试公告", Jsoup.parse(page.body()).select("p").text());
+        PageData api = BrowserPageTool.capture(site.resolve("/old")).getFirst();
+        assertEquals(BrowserPageTool.Format.JSON, api.format());
         assertEquals(json, api.body());
         assertEquals(site.resolve("/api"), api.url());
         assertEquals(api.url(), api.baseUrl());

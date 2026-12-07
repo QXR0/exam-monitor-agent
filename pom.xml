@@ -15,7 +15,6 @@
     <modules>
         <module>exam-common</module>
         <module>exam-tool</module>
-        <module>exam-workflow</module>
         <module>exam-agent</module>
         <module>exam-bootstrap</module>
     </modules>
@@ -38,9 +37,9 @@
                 <version>${project.version}</version>
             </dependency>
             <dependency>
-                <groupId>com.xq</groupId>
-                <artifactId>exam-workflow</artifactId>
-                <version>${project.version}</version>
+                <groupId>io.agentscope</groupId>
+                <artifactId>agentscope-core</artifactId>
+                <version>${agentscope.version}</version>
             </dependency>
             <dependency>
                 <groupId>com.xq</groupId>

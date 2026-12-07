@@ -1,4 +1,10 @@
-package com.xq.exam_monitor_agent;
+package com.xq.exam_monitor_agent.tool;
+
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.xq.exam_monitor_agent.common.Notice;
+import com.xq.exam_monitor_agent.common.NoticeRecipe;
+import com.xq.exam_monitor_agent.common.NoticeResult;
+import org.jsoup.Jsoup;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -7,17 +13,19 @@ import java.io.InputStream;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.List;
-import java.util.Map;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 
-class RecipeExecutorTest {
+class NoticeToolTest {
     private static final URI RECRUITMENT = URI.create("https://example.org/recruit/list.html");
-    private final RecipeExecutor executor = new RecipeExecutor();
+    /** 输入样本、页面地址和配方，按浏览器 HTML 分支的读法返回解析结果。 */
+    private static NoticeResult parse(String html, URI url, NoticeRecipe recipe) {
+        return HtmlNoticeTool.parse(recipe, Jsoup.parse(html, url.toString()), url);
+    }
 
     private static String fixture(String name) throws IOException {
-        try (InputStream in = RecipeExecutorTest.class.getResourceAsStream("/list-recipe/" + name)) {
+        try (InputStream in = NoticeToolTest.class.getResourceAsStream("/list-recipe/" + name)) {
             assertNotNull(in, name);
             return new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
@@ -25,8 +33,8 @@ class RecipeExecutorTest {
 
     @Test
     void oneRecipeReadsTwoColumnsAndReportsOriginalRows() throws IOException {
-        ListRecipe recipe = RecipeValidator.readRecipe(fixture("recipe.json"));
-        ParseResult first = executor.execute(fixture("recruitment.html"), RECRUITMENT, recipe);
+        NoticeRecipe recipe = RecipeValidationTool.readRecipe(fixture("recipe.json"));
+        NoticeResult first = parse(fixture("recruitment.html"), RECRUITMENT, recipe);
         String detail = "https://example.org/recruit/detail/1.html?id=1";
         assertEquals(List.of(
                 new Notice("考试报名时间通知", detail, "2026-12-03"),
@@ -38,21 +46,21 @@ class RecipeExecutorTest {
         assertEquals(2.0 / 6, first.emptyTitleRate().orElseThrow());
         assertEquals(2, first.invalidLinkCount());
         assertEquals(1, first.duplicateCount());
-        assertEquals(List.of(new ParseResult.Duplicate(detail, 1, 3)), first.duplicates());
-        assertEquals(List.of(2, 4, 5, 6), first.dateIssues().stream().map(ParseResult.DateIssue::row).toList());
+        assertEquals(List.of(new NoticeResult.Duplicate(detail, 1, 3)), first.duplicates());
+        assertEquals(List.of(2, 4, 5, 6), first.dateIssues().stream().map(NoticeResult.DateIssue::row).toList());
 
         URI interview = URI.create("https://example.org/interview/list.html");
-        ParseResult second = executor.execute(fixture("interviews.html"), interview, recipe);
+        NoticeResult second = parse(fixture("interviews.html"), interview, recipe);
         assertEquals(List.of(
                 new Notice("面试通知", "https://example.org/interview/detail/1.html?id=1", "2026-12-04"),
                 new Notice("递补通知", "https://example.org/interview/detail/1.html?id=2", "待定")), second.notices());
         assertEquals(0, second.duplicateCount());
-        assertEquals(List.of(new ParseResult.DateIssue(2, "待定")), second.dateIssues());
+        assertEquals(List.of(new NoticeResult.DateIssue(2, "待定")), second.dateIssues());
     }
 
     @Test
     void unmatchedSelectorHasNoDenominator() throws IOException {
-        ParseResult result = executor.execute("<p>暂无公告</p>", RECRUITMENT, RecipeValidator.readRecipe(fixture("recipe.json")));
+        NoticeResult result = parse("<p>暂无公告</p>", RECRUITMENT, RecipeValidationTool.readRecipe(fixture("recipe.json")));
         assertEquals(0, result.matchedCount());
         assertTrue(result.emptyTitleRate().isEmpty());
         assertTrue(result.notices().isEmpty());
@@ -60,10 +68,10 @@ class RecipeExecutorTest {
 
     @Test
     void optionalDateAndNormalizedDetailUrls() throws IOException {
-        ListRecipe recipe = RecipeValidator.readRecipe(fixture("recipe.json"));
-        ListRecipe.ListRule list = recipe.list();
-        ListRecipe undated = new ListRecipe(recipe.request(),
-                new ListRecipe.ListRule(list.itemSelector(), list.title(), list.link(), null));
+        NoticeRecipe recipe = RecipeValidationTool.readRecipe(fixture("recipe.json"));
+        NoticeRecipe.HtmlRule list = recipe.html();
+        NoticeRecipe undated = new NoticeRecipe(recipe.module(), recipe.sourceUrl(),
+                new NoticeRecipe.HtmlRule(list.itemSelector(), list.title(), list.link(), null), null);
         String html = """
                 <ul class="notices">
                   <li><a href="HTTPS://EXAMPLE.ORG:443/detail?id=%2F">一</a></li>
@@ -71,12 +79,12 @@ class RecipeExecutorTest {
                   <li><a href="http://">无效</a></li>
                 </ul>
                 """;
-        ParseResult result = executor.execute(html, RECRUITMENT, undated);
+        NoticeResult result = parse(html, RECRUITMENT, undated);
         assertEquals(2, result.validCount());
         assertEquals(1, result.invalidLinkCount());
         assertTrue(result.dateIssues().isEmpty());
         assertEquals("", result.notices().getFirst().date());
-        assertEquals(List.of(new ParseResult.Duplicate("https://example.org/detail?id=%2F", 1, 2)), result.duplicates());
+        assertEquals(List.of(new NoticeResult.Duplicate("https://example.org/detail?id=%2F", 1, 2)), result.duplicates());
     }
 
     @ParameterizedTest
@@ -92,7 +100,7 @@ class RecipeExecutorTest {
             """)
     void rejectsInvalidRecipeBeforeParsingHtml(String original, String invalid) throws IOException {
         String json = fixture("recipe.json").replace(original, invalid);
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readRecipe(json));
+        assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(json));
     }
 
     @Test
@@ -101,44 +109,29 @@ class RecipeExecutorTest {
         String oldJson = currentJson
                 .replace("\"request\":", "\"schemaVersion\":1, \"identity\":{\"by\":\"detailUrl\"}, \"request\":")
                 .replace("\"link\": {", "\"link\": {\"resolveAgainst\":\"responseUrl\",");
-        ListRecipe current = RecipeValidator.readRecipe(currentJson);
-        ListRecipe previous = RecipeValidator.readRecipe(oldJson);
+        NoticeRecipe current = RecipeValidationTool.readRecipe(currentJson);
+        NoticeRecipe previous = RecipeValidationTool.readRecipe(oldJson);
         assertEquals(current, previous);
         String html = fixture("recruitment.html");
-        assertEquals(executor.execute(html, RECRUITMENT, current), executor.execute(html, RECRUITMENT, previous));
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readRecipe(oldJson.replace("\"schemaVersion\":1", "\"schemaVersion\":2")));
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readRecipe(oldJson.replace("detailUrl", "articleId")));
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readRecipe(oldJson.replace("responseUrl", "entryUrl")));
+        assertEquals(parse(html, RECRUITMENT, current), parse(html, RECRUITMENT, previous));
+        assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(oldJson.replace("\"schemaVersion\":1", "\"schemaVersion\":2")));
+        assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(oldJson.replace("detailUrl", "articleId")));
+        assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(oldJson.replace("responseUrl", "entryUrl")));
     }
 
     @Test
     void rejectsOversizedSelectorAndTrailingJson() throws IOException {
         String json = fixture("recipe.json");
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readRecipe(json.replace("ul.notices > li", "a".repeat(257))));
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readRecipe(json + "{}"));
+        assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(json.replace("ul.notices > li", "a".repeat(257))));
+        assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(json + "{}"));
     }
 
     @Test
-    void readsColumnBindingAndFormRecipeIndependently() throws IOException {
-        String column = """
-                {"sourceId":"jobs","entryUrl":"https://example.org/list","recipeId":"notices",
-                 "activeVersion":7,"params":{"columnId":"101"}}
-                """;
-        SourceConfig source = RecipeValidator.readSource(column);
-        assertEquals(7, source.activeVersion());
-        assertEquals(Map.of("columnId", "101"), source.params());
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readSource(column.replace("https://example.org/list", "/list")));
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readSource(column.replace("\"101\"", "101")));
+    void rejectsRetiredFormRequest() throws IOException {
         String json = fixture("recipe.json").replace("{ \"method\": \"GET\" }", """
                 {"method":"POST_FORM","fields":{"column":{"fromParam":"columnId"},"page":{"literal":"1"}}}
                 """);
-        ListRecipe form = RecipeValidator.readRecipe(json);
-        assertEquals("POST_FORM", form.request().method());
-        assertEquals("columnId", form.request().fields().get("column").fromParam());
-        assertEquals("1", form.request().fields().get("page").literal());
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readRecipe(json.replace("\"literal\":\"1\"", "\"literal\":\"1\",\"fromParam\":\"x\"")));
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readRecipe(json.replace("\"fromParam\":\"columnId\"", "")));
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidator.readRecipe(json.replace("POST_FORM", "GET")));
+        assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(json));
     }
 
     @Test
@@ -152,11 +145,15 @@ class RecipeExecutorTest {
                     {"name":"面试","href":"2.html"}
                 ]}}
                 """;
-        JsonNoticeParser parser = new JsonNoticeParser();
-        List<Notice> notices = parser.parse(json, RECRUITMENT, "/data/rows", "/name", "/href", "/date");
+        ObjectMapper mapper = new ObjectMapper();
+        NoticeRecipe recipe = new NoticeRecipe("报名", null, null,
+                new NoticeRecipe.JsonRule("/data/rows", "/name", "/href", "/date"));
+        NoticeResult result = JsonNoticeTool.parse(recipe, mapper.readTree(json), RECRUITMENT, RECRUITMENT);
         assertEquals(List.of(new Notice("报名", RECRUITMENT + "?id=1", " 待定 "),
-                new Notice("面试", "https://example.org/recruit/2.html", "")), notices);
+                new Notice("面试", "https://example.org/recruit/2.html", "")), result.notices());
+        NoticeRecipe wrongPath = new NoticeRecipe("报名", null, null,
+                new NoticeRecipe.JsonRule("/data", "/name", "/href", null));
         assertThrows(IllegalArgumentException.class,
-                () -> parser.parse(json, RECRUITMENT, "/data", "/name", "/href", null));
+                () -> JsonNoticeTool.parse(wrongPath, mapper.readTree(json), RECRUITMENT, RECRUITMENT));
     }
 }

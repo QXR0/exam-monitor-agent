@@ -1,4 +1,4 @@
-package com.xq.exam_monitor_agent;
+package com.xq.exam_monitor_agent.tool;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.StreamReadFeature;
@@ -13,6 +13,7 @@ import com.fasterxml.jackson.databind.json.JsonMapper;
 import com.fasterxml.jackson.databind.node.IntNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.type.LogicalType;
+import com.xq.exam_monitor_agent.common.NoticeRecipe;
 import java.net.URI;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -20,31 +21,43 @@ import java.time.format.ResolverStyle;
 import java.time.temporal.ChronoField;
 import java.util.List;
 import java.util.Locale;
-import java.util.Map;
+import org.jsoup.nodes.Document;
 import org.jsoup.select.QueryParser;
 
-public class RecipeValidator {
+public final class RecipeValidationTool {
+    private RecipeValidationTool() {}
+
     private static final int MAX_JSON_LENGTH = 32_768;
     private static final int MAX_SELECTOR_LENGTH = 256;
     private static final ObjectMapper JSON = JsonMapper.builder()
-            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)     //禁止 JSON 对象出现重复字段
-            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)   //禁止 JSON 主体后面出现多余的数据。
-            .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES) // 拒绝拼错或未定义的字段名
-            .enable(DeserializationFeature.FAIL_ON_NULL_FOR_PRIMITIVES)//禁止 JSON 中的 null 被赋值给 Java 基本数据类型
-            .disable(DeserializationFeature.ACCEPT_FLOAT_AS_INT)       //禁止将浮点数自动转换为整数
-            .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)           //禁止将字符串、数字、布尔值等标量类型自动转换为其他类型
+            .enable(StreamReadFeature.STRICT_DUPLICATE_DETECTION)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
+            .enable(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES)
+            .disable(MapperFeature.ALLOW_COERCION_OF_SCALARS)
             .build();
 
     static {
-        // 配方里写字符串的地方要用双引号，例如表单值 "1"。数字 1 不能自动当成 "1"。
+        // 栏目名和字段路径都必须是字符串，避免把误填的数字或布尔值当成名称。
         MutableCoercionConfig text = JSON.coercionConfigFor(LogicalType.Textual);
         text.setCoercion(CoercionInputShape.Boolean, CoercionAction.Fail);
         text.setCoercion(CoercionInputShape.Integer, CoercionAction.Fail);
         text.setCoercion(CoercionInputShape.Float, CoercionAction.Fail);
     }
 
-    public static ListRecipe readRecipe(String json) {
-        ObjectNode document = decode(json, ObjectNode.class);
+    /** 输入一份配方 JSON，返回校验后的栏目配方。旧 HTML 样本也从此入口读取。 */
+    public static NoticeRecipe readRecipe(String json) {
+        if (json == null || json.length() > MAX_JSON_LENGTH) {
+            throw new IllegalArgumentException("配方 JSON 缺失或超过长度限制");
+        }
+        ObjectNode document;
+        try {
+            document = JSON.readValue(json, ObjectNode.class);
+        } catch (JsonProcessingException e) {
+            throw new IllegalArgumentException("配方 JSON 无效：" + e.getOriginalMessage(), e);
+        }
+        if (document == null) {
+            throw new IllegalArgumentException("需要 JSON 对象");
+        }
         // 已保存的旧配方有三项固定设置。只接受旧执行器支持的组合，再按当前格式读取。
         if (document.has("schemaVersion")) {
             if (!IntNode.valueOf(1).equals(document.get("schemaVersion"))) {
@@ -62,8 +75,29 @@ public class RecipeValidator {
             document.remove("identity");
             oldLink.remove("resolveAgainst");
         }
+        if (document.has("list")) {
+            // 旧样本的 GET 已由浏览器导航完成。其他请求不能当成 GET 悄悄执行。
+            JsonNode request = document.remove("request");
+            ObjectNode get = JSON.createObjectNode().put("method", "GET");
+            if (request instanceof ObjectNode oldRequest && oldRequest.has("fields")) {
+                JsonNode fields = oldRequest.get("fields");
+                if (fields.isNull() || (fields.isObject() && fields.isEmpty())) {
+                    oldRequest.remove("fields");
+                }
+            }
+            if (!get.equals(request)) {
+                throw new IllegalArgumentException("旧配方需要 GET，请用实际响应的解析规则迁移表单配方");
+            }
+            if (document.has("html") || document.has("json")) {
+                throw new IllegalArgumentException("旧 list 不能与新栏目规则混用");
+            }
+            document.set("html", document.remove("list"));
+            if (!document.has("module")) {
+                document.put("module", "notices");
+            }
+        }
         try {
-            ListRecipe recipe = JSON.treeToValue(document, ListRecipe.class);
+            NoticeRecipe recipe = JSON.treeToValue(document, NoticeRecipe.class);
             validate(recipe);
             return recipe;
         } catch (JsonProcessingException e) {
@@ -71,82 +105,56 @@ public class RecipeValidator {
         }
     }
 
-    public static SourceConfig readSource(String json) {
-        SourceConfig source = decode(json, SourceConfig.class);
-        validateName(source.sourceId(), "sourceId");
-        validateName(source.recipeId(), "recipeId");
-        if (source.activeVersion() <= 0) {
-            throw new IllegalArgumentException("activeVersion 必须为正整数");
-        }
-        URI url = source.entryUrl();
-        if (!isHttpUrl(url)) {
-            throw new IllegalArgumentException("entryUrl 需要完整的 HTTP(S) 地址");
-        }
-        Map<String, String> params = source.params();
-        if (params == null) {
-            params = Map.of(); // 没有填写 params 时，用空的参数表。
-        }
-        if (params.size() > 32) {
-            throw new IllegalArgumentException("params 最多支持 32 项");
-        }
-        for (Map.Entry<String, String> entry : params.entrySet()) {
-            validateName(entry.getKey(), "params 参数名");
-            String value = entry.getValue();
-            if (value == null || value.length() > 1024) {
-                throw new IllegalArgumentException("params 参数值过长或缺失");
-            }
-        }
-        return new SourceConfig(source.sourceId(), url, source.recipeId(), source.activeVersion(), Map.copyOf(params));
-    }
-
-    private static <T> T decode(String json, Class<T> type) {
-        if (json == null || json.length() > MAX_JSON_LENGTH) {
-            throw new IllegalArgumentException("JSON 缺失或超过长度限制");
-        }
-        try {
-            T value = JSON.readValue(json, type);
-            if (value == null) {
-                throw new IllegalArgumentException("需要 JSON 对象");
-            }
-            return value;
-        } catch (JsonProcessingException e) {
-            throw new IllegalArgumentException("配方或栏目 JSON 无效：" + e.getOriginalMessage(), e);
-        }
-    }
-
-    /** 校验手写或从 JSON 读入的配方。遇到错误抛出异常，通过后执行器才能处理 HTML。 */
-    public static void validate(ListRecipe recipe) {
+    /** 输入一份栏目配方，逐项校验。成功时直接返回，配置错误时抛出异常。 */
+    public static void validate(NoticeRecipe recipe) {
         if (recipe == null) {
             throw new IllegalArgumentException("配方不能为空");
         }
-        validateRequest(recipe.request());
-
-        ListRecipe.ListRule list = recipe.list();
-        if (list == null || list.title() == null || list.link() == null) {
-            throw new IllegalArgumentException("list、title 和 link 必填");
+        validateName(recipe.module(), "module");
+        if (recipe.sourceUrl() != null && !isHttpUrl(recipe.sourceUrl())) {
+            throw new IllegalArgumentException("sourceUrl 需要完整的 HTTP(S) 地址");
         }
-        validateSelector(list.itemSelector(), "list.itemSelector");
+        // 两种规则都缺失或都填写时，无法确定该用哪种解析方式。
+        if ((recipe.html() == null) == (recipe.json() == null)) {
+            throw new IllegalArgumentException("每个栏目需要 html 或 json 中的一种解析规则");
+        }
+        NoticeRecipe.JsonRule json = recipe.json();
+        if (json != null) {
+            validatePointer(json.items(), "json.items", true);
+            validatePointer(json.title(), "json.title", false);
+            validatePointer(json.link(), "json.link", false);
+            if (json.date() != null) {
+                validatePointer(json.date(), "json.date", false);
+            }
+            return;
+        }
+
+        NoticeRecipe.HtmlRule list = recipe.html();
+        if (list.title() == null || list.link() == null) {
+            throw new IllegalArgumentException("html.title 和 html.link 必填");
+        }
+        validateSelector(list.itemSelector(), "html.itemSelector");
 
         // 同一条公告的标题可以先读 title 属性，再用链接文字兜底。依次检查每一种读法。
-        ListRecipe.Title title = list.title();
+        NoticeRecipe.Title title = list.title();
         validateSelector(title.selector(), "title.selector");
-        List<ListRecipe.Read> reads = title.read();
+        List<NoticeRecipe.Read> reads = title.read();
         if (reads == null || reads.isEmpty() || reads.size() > 8) {
             throw new IllegalArgumentException("title.read 需要 1 到 8 条读取规则");
         }
-        for (ListRecipe.Read rule : reads) {
+        for (NoticeRecipe.Read rule : reads) {
             validateReadRule(rule, "title.read");
         }
 
         // 链接必须能从 href 等属性读出地址。
-        ListRecipe.Link link = list.link();
+        NoticeRecipe.Link link = list.link();
         validateSelector(link.selector(), "link.selector");
         validateReadRule(link.read(), "link.read");
         if (link.read().attr() == null) {
             throw new IllegalArgumentException("link.read 需要指定链接属性");
         }
 
-        ListRecipe.PublishedDate date = list.publishedDate();
+        NoticeRecipe.PublishedDate date = list.publishedDate();
         if (date == null) {
             return; // 栏目可以只采集标题和详情链接。
         }
@@ -164,44 +172,28 @@ public class RecipeValidator {
         }
     }
 
-    private static void validateRequest(ListRecipe.Request request) {
-        if (request == null) {
-            throw new IllegalArgumentException("request 必填");
+    /** 输入配方、实际来源和已经解码的正文，返回该正文是否包含配方指定的列表。 */
+    static boolean matches(NoticeRecipe recipe, URI sourceUrl, Document html, JsonNode json) {
+        if (recipe.sourceUrl() != null && !recipe.sourceUrl().equals(sourceUrl)) {
+            return false;
         }
-        Map<String, ListRecipe.FormField> fields = request.fields();
-        if ("GET".equals(request.method())) {
-            if (fields != null && !fields.isEmpty()) {
-                throw new IllegalArgumentException("GET 不接受表单字段");
-            }
+        if (recipe.html() != null) {
+            return html != null && html.selectFirst(recipe.html().itemSelector()) != null;
+        }
+        return json != null && json.at(recipe.json().items()).isArray();
+    }
+
+    /** 输入 JSON Pointer 和字段名，校验路径写法。公告数组可以用空字符串指向文档根节点。 */
+    private static void validatePointer(String path, String field, boolean allowRoot) {
+        if (allowRoot && "".equals(path)) {
             return;
         }
-        if (!"POST_FORM".equals(request.method())) {
-            throw new IllegalArgumentException("request.method 仅支持 GET 或 POST_FORM");
-        }
-        if (fields == null || fields.isEmpty() || fields.size() > 32) {
-            throw new IllegalArgumentException("POST_FORM 需要 1 到 32 个字段");
-        }
-        for (Map.Entry<String, ListRecipe.FormField> entry : fields.entrySet()) {
-            String key = entry.getKey();
-            validateName(key, "表单字段名");
-            ListRecipe.FormField field = entry.getValue();
-            if (field == null) {
-                throw new IllegalArgumentException("表单字段 " + key + " 缺少取值规则");
-            }
-            boolean hasLiteral = field.literal() != null;
-            boolean hasParam = field.fromParam() != null;
-            // 两者相等表示两项都填了，或两项都没填。
-            if (hasLiteral == hasParam) {
-                throw new IllegalArgumentException("表单字段 " + key + " 必须选择 literal 或 fromParam 之一");
-            }
-            if (hasParam) {
-                validateName(field.fromParam(), "fromParam");
-            } else if (field.literal().length() > 1024) {
-                throw new IllegalArgumentException("literal 过长");
-            }
+        if (path == null || !path.startsWith("/") || path.matches("(?s).*~(?![01]).*")) {
+            throw new IllegalArgumentException(field + " 需要有效的 JSON Pointer");
         }
     }
 
+    /** 输入 CSS 选择器和字段名，检查能否编译，失败时报告出错的字段。 */
     private static void validateSelector(String value, String field) {
         if (value == null || value.isBlank() || value.length() > MAX_SELECTOR_LENGTH) {
             throw new IllegalArgumentException(field + " 需要 1 到 " + MAX_SELECTOR_LENGTH + " 个字符");
@@ -213,7 +205,8 @@ public class RecipeValidator {
         }
     }
 
-    private static void validateReadRule(ListRecipe.Read rule, String field) {
+    /** 输入读取规则和字段名，检查是否只选了属性或正文中的一种。 */
+    private static void validateReadRule(NoticeRecipe.Read rule, String field) {
         if (rule == null) {
             throw new IllegalArgumentException(field + " 必填");
         }
@@ -227,6 +220,7 @@ public class RecipeValidator {
         }
     }
 
+    /** 输入日期格式，返回严格校验年月日的解析器。 */
     static DateTimeFormatter dateFormat(String pattern) {
         if (pattern == null || pattern.isBlank() || pattern.length() > 80) {
             throw new IllegalArgumentException("日期格式为空或过长");
@@ -235,11 +229,13 @@ public class RecipeValidator {
                 .toFormatter(Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
     }
 
+    /** 输入可能为空的网址，返回它是否为完整的 HTTP(S) 地址。 */
     static boolean isHttpUrl(URI url) {
         return url != null && url.getHost() != null && url.getRawUserInfo() == null
                 && ("http".equalsIgnoreCase(url.getScheme()) || "https".equalsIgnoreCase(url.getScheme()));
     }
 
+    /** 输入名称和对应字段名，名称缺失或过长时抛出异常。 */
     private static void validateName(String value, String field) {
         if (value == null || value.isBlank() || value.length() > 128) {
             throw new IllegalArgumentException(field + " 缺失或过长");
