@@ -49,8 +49,8 @@ final class NoticeRows {
         return new NoticeResult(module, sourceUrl, notices, matchedCount, emptyTitles, invalidLinks, duplicates, dateIssues);
     }
 
-    /** 输入基址和原始链接，返回规范化的详情网址，无法使用的链接返回空字符串。 */
-    private static String resolveLink(URI base, String href) {
+    /** 输入基址和原始链接，返回规范化的 HTTP(S) 网址，无法使用的链接返回空字符串。 */
+    static String resolveLink(URI base, String href) {
         if (href.isBlank() || href.startsWith("#")) {
             return "";
         }

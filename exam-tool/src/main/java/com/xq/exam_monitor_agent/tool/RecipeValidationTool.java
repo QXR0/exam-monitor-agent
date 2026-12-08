@@ -10,10 +10,10 @@ import com.fasterxml.jackson.databind.cfg.CoercionAction;
 import com.fasterxml.jackson.databind.cfg.CoercionInputShape;
 import com.fasterxml.jackson.databind.cfg.MutableCoercionConfig;
 import com.fasterxml.jackson.databind.json.JsonMapper;
-import com.fasterxml.jackson.databind.node.IntNode;
-import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.fasterxml.jackson.databind.type.LogicalType;
 import com.xq.exam_monitor_agent.common.NoticeRecipe;
+import io.agentscope.core.tool.Tool;
+import io.agentscope.core.tool.ToolParam;
 import java.net.URI;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
@@ -25,7 +25,7 @@ import org.jsoup.nodes.Document;
 import org.jsoup.select.QueryParser;
 
 public final class RecipeValidationTool {
-    private RecipeValidationTool() {}
+    public record Validation(boolean valid, String message) {}
 
     private static final int MAX_JSON_LENGTH = 32_768;
     private static final int MAX_SELECTOR_LENGTH = 256;
@@ -44,64 +44,28 @@ public final class RecipeValidationTool {
         text.setCoercion(CoercionInputShape.Float, CoercionAction.Fail);
     }
 
-    /** 输入一份配方 JSON，返回校验后的栏目配方。旧 HTML 样本也从此入口读取。 */
+    /** 输入候选配方 JSON，返回是否通过以及具体原因，供 Agent 修改后再次提交。 */
+    @Tool(name = "validateRecipe", description = "检查一份栏目配方的字段、CSS 选择器、JSON Pointer 和日期格式，返回 valid 和原因")
+    public Validation validateRecipe(@ToolParam(name = "recipeJson", description = "完整的栏目配方 JSON 字符串") String recipeJson) {
+        try {
+            readRecipe(recipeJson);
+            return new Validation(true, "配方格式有效，可以在选定来源上试采");
+        } catch (IllegalArgumentException e) {
+            return new Validation(false, e.getMessage());
+        }
+    }
+
+    /** 输入单个栏目的配方 JSON，返回校验后的配方。字段或规则无效时抛出异常。 */
     public static NoticeRecipe readRecipe(String json) {
         if (json == null || json.length() > MAX_JSON_LENGTH) {
             throw new IllegalArgumentException("配方 JSON 缺失或超过长度限制");
         }
-        ObjectNode document;
         try {
-            document = JSON.readValue(json, ObjectNode.class);
-        } catch (JsonProcessingException e) {
-            throw new IllegalArgumentException("配方 JSON 无效：" + e.getOriginalMessage(), e);
-        }
-        if (document == null) {
-            throw new IllegalArgumentException("需要 JSON 对象");
-        }
-        // 已保存的旧配方有三项固定设置。只接受旧执行器支持的组合，再按当前格式读取。
-        if (document.has("schemaVersion")) {
-            if (!IntNode.valueOf(1).equals(document.get("schemaVersion"))) {
-                throw new IllegalArgumentException("无法读取这个版本的旧配方");
-            }
-            ObjectNode oldIdentity = JSON.createObjectNode().put("by", "detailUrl");
-            if (!oldIdentity.equals(document.get("identity"))) {
-                throw new IllegalArgumentException("旧配方需要按详情 URL 识别公告");
-            }
-            JsonNode link = document.path("list").path("link");
-            if (!(link instanceof ObjectNode oldLink) || !"responseUrl".equals(oldLink.path("resolveAgainst").textValue())) {
-                throw new IllegalArgumentException("旧配方需要按最终响应地址补全链接");
-            }
-            document.remove("schemaVersion");
-            document.remove("identity");
-            oldLink.remove("resolveAgainst");
-        }
-        if (document.has("list")) {
-            // 旧样本的 GET 已由浏览器导航完成。其他请求不能当成 GET 悄悄执行。
-            JsonNode request = document.remove("request");
-            ObjectNode get = JSON.createObjectNode().put("method", "GET");
-            if (request instanceof ObjectNode oldRequest && oldRequest.has("fields")) {
-                JsonNode fields = oldRequest.get("fields");
-                if (fields.isNull() || (fields.isObject() && fields.isEmpty())) {
-                    oldRequest.remove("fields");
-                }
-            }
-            if (!get.equals(request)) {
-                throw new IllegalArgumentException("旧配方需要 GET，请用实际响应的解析规则迁移表单配方");
-            }
-            if (document.has("html") || document.has("json")) {
-                throw new IllegalArgumentException("旧 list 不能与新栏目规则混用");
-            }
-            document.set("html", document.remove("list"));
-            if (!document.has("module")) {
-                document.put("module", "notices");
-            }
-        }
-        try {
-            NoticeRecipe recipe = JSON.treeToValue(document, NoticeRecipe.class);
+            NoticeRecipe recipe = JSON.readValue(json, NoticeRecipe.class);
             validate(recipe);
             return recipe;
         } catch (JsonProcessingException e) {
-            throw new IllegalArgumentException("配方字段无效：" + e.getOriginalMessage(), e);
+            throw new IllegalArgumentException("配方 JSON 无效：" + e.getOriginalMessage(), e);
         }
     }
 
@@ -225,8 +189,12 @@ public final class RecipeValidationTool {
         if (pattern == null || pattern.isBlank() || pattern.length() > 80) {
             throw new IllegalArgumentException("日期格式为空或过长");
         }
-        return new DateTimeFormatterBuilder().appendPattern(pattern).parseDefaulting(ChronoField.ERA, 1)
-                .toFormatter(Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
+        try {
+            return new DateTimeFormatterBuilder().appendPattern(pattern).parseDefaulting(ChronoField.ERA, 1)
+                    .toFormatter(Locale.ROOT).withResolverStyle(ResolverStyle.STRICT);
+        } catch (IllegalArgumentException e) {
+            throw new IllegalArgumentException("publishedDate.formats 中的日期格式无效：" + pattern, e);
+        }
     }
 
     /** 输入可能为空的网址，返回它是否为完整的 HTTP(S) 地址。 */

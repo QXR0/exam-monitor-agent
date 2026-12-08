@@ -1,6 +1,6 @@
 {
-  "request": { "method": "GET" },
-  "list": {
+  "module": "notices",
+  "html": {
     "itemSelector": "ul.notices > li",
     "title": { "selector": "a", "read": [{ "attr": "title" }, { "text": true }] },
     "link": { "selector": "a", "read": { "attr": "href" } },

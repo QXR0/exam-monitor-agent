@@ -89,14 +89,14 @@ class NoticeToolTest {
 
     @ParameterizedTest
     @CsvSource(delimiter = '|', textBlock = """
-            "request": | "unexpected":0, "request":
+            "module": | "unexpected":0, "module":
             "text": true | "text": true, "script":"value"
             "text": true | "attr":"title", "text": true
             "text": true | "text": false
             ul.notices > li | [[
-            "request": | "identity":{"by":"articleId"}, "request":
+            "module": | "identity":{"by":"articleId"}, "module":
             "link": { | "link": { "resolveAgainst": "entryUrl",
-            "method": "GET" | "method": "PUT"
+            "module": "notices" | "module": ""
             """)
     void rejectsInvalidRecipeBeforeParsingHtml(String original, String invalid) throws IOException {
         String json = fixture("recipe.json").replace(original, invalid);
@@ -104,19 +104,16 @@ class NoticeToolTest {
     }
 
     @Test
-    void previouslySavedRecipeReadsTheSameNotices() throws IOException {
+    void invalidRecipeDoesNotBlockTheNextModule() throws IOException {
         String currentJson = fixture("recipe.json");
-        String oldJson = currentJson
-                .replace("\"request\":", "\"schemaVersion\":1, \"identity\":{\"by\":\"detailUrl\"}, \"request\":")
-                .replace("\"link\": {", "\"link\": {\"resolveAgainst\":\"responseUrl\",");
-        NoticeRecipe current = RecipeValidationTool.readRecipe(currentJson);
-        NoticeRecipe previous = RecipeValidationTool.readRecipe(oldJson);
-        assertEquals(current, previous);
-        String html = fixture("recruitment.html");
-        assertEquals(parse(html, RECRUITMENT, current), parse(html, RECRUITMENT, previous));
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(oldJson.replace("\"schemaVersion\":1", "\"schemaVersion\":2")));
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(oldJson.replace("detailUrl", "articleId")));
-        assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(oldJson.replace("responseUrl", "entryUrl")));
+        String oldJson = currentJson.replace("\"html\":", "\"request\":{\"method\":\"GET\"},\"list\":");
+        RecipeValidationTool validator = new RecipeValidationTool();
+        assertFalse(validator.validateRecipe(oldJson).valid());
+        assertTrue(validator.validateRecipe(currentJson).valid());
+        NoticeRecipe valid = RecipeValidationTool.readRecipe(currentJson);
+        NoticeRecipe invalid = new NoticeRecipe("interviews", null, null, null);
+        assertDoesNotThrow(() -> new NoticeTool(List.of(invalid, valid)));
+        assertEquals(3, parse(fixture("recruitment.html"), RECRUITMENT, valid).validCount());
     }
 
     @Test
@@ -128,8 +125,8 @@ class NoticeToolTest {
 
     @Test
     void rejectsRetiredFormRequest() throws IOException {
-        String json = fixture("recipe.json").replace("{ \"method\": \"GET\" }", """
-                {"method":"POST_FORM","fields":{"column":{"fromParam":"columnId"},"page":{"literal":"1"}}}
+        String json = fixture("recipe.json").replace("\"html\":", """
+                "request":{"method":"POST_FORM","fields":{"column":{"fromParam":"columnId"},"page":{"literal":"1"}}},"html":
                 """);
         assertThrows(IllegalArgumentException.class, () -> RecipeValidationTool.readRecipe(json));
     }

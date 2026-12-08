@@ -1,9 +1,6 @@
 package com.xq.exam_monitor_agent.tool;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.DeserializationFeature;
 import com.fasterxml.jackson.databind.JsonNode;
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xq.exam_monitor_agent.common.NoticeRecipe;
 import com.xq.exam_monitor_agent.common.NoticeResult;
 import com.xq.exam_monitor_agent.tool.BrowserPageTool.PageData;
@@ -17,23 +14,36 @@ import java.util.Set;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 
+/** 供已有 Java 调用方按预设配方批量采集。NoticeAgent 使用可逐步检查和修订配方的工具。 */
 public final class NoticeTool {
-    private static final ObjectMapper JSON = new ObjectMapper().enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS);
+    private static final System.Logger LOG = System.getLogger(NoticeTool.class.getName());
     private final List<NoticeRecipe> recipes;
 
-    /** 输入本次采集的栏目配方，校验后保存。每个栏目名对应一份配方。 */
+    /** 输入本次采集的配方，按栏目保存第一份有效配方。全部无效时抛出异常。 */
     public NoticeTool(List<NoticeRecipe> recipes) {
         if (recipes == null || recipes.isEmpty()) {
             throw new IllegalArgumentException("至少需要一份栏目配方");
         }
         Set<String> modules = new HashSet<>();
+        List<NoticeRecipe> validRecipes = new ArrayList<>();
         for (NoticeRecipe recipe : recipes) {
-            RecipeValidationTool.validate(recipe);
-            if (!modules.add(recipe.module())) {
-                throw new IllegalArgumentException("栏目名重复：" + recipe.module());
+            try {
+                RecipeValidationTool.validate(recipe);
+            } catch (IllegalArgumentException e) {
+                String module = recipe == null ? null : recipe.module();
+                LOG.log(System.Logger.Level.WARNING, "跳过栏目 {0} 的无效配方：{1}", module, e.getMessage());
+                continue;
             }
+            if (!modules.add(recipe.module())) {
+                LOG.log(System.Logger.Level.WARNING, "跳过栏目 {0} 的重复配方", recipe.module());
+                continue;
+            }
+            validRecipes.add(recipe);
         }
-        this.recipes = List.copyOf(recipes);
+        if (validRecipes.isEmpty()) {
+            throw new IllegalArgumentException("没有可用的栏目配方");
+        }
+        this.recipes = List.copyOf(validRecipes);
     }
 
     /** 输入入口网址，只打开一次浏览器，返回各栏目在各份响应中匹配到的公告。 */
@@ -51,8 +61,8 @@ public final class NoticeTool {
                 html = Jsoup.parse(page.body(), page.url().toString());
             } else {
                 try {
-                    json = JSON.readTree(page.body());
-                } catch (JsonProcessingException invalidJson) {
+                    json = JsonNoticeTool.readDocument(page);
+                } catch (IllegalArgumentException invalidJson) {
                     // 页面还可能请求其他服务，损坏的接口正文不妨碍读取同页其他栏目。
                     continue;
                 }
