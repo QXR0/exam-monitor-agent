@@ -1,7 +1,5 @@
 package com.xq.exam_monitor_agent.tool;
 
-import com.fasterxml.jackson.databind.JsonNode;
-import com.xq.exam_monitor_agent.tool.BrowserPageTool.Format;
 import com.xq.exam_monitor_agent.tool.BrowserPageTool.PageData;
 import io.agentscope.core.agent.RuntimeContext;
 import io.agentscope.core.tool.Tool;
@@ -9,7 +7,6 @@ import io.agentscope.core.tool.ToolParam;
 import java.net.URI;
 import java.util.LinkedHashMap;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -27,9 +24,6 @@ public final class ModuleTool {
     private static final Pattern LIST_PATH = Pattern.compile(
             ".*/(?:(?:col(?:umn)?|channel|categor(?:y|ies)|modules?)/[^/.]+|(?:list|index|column|channel)(?:[_-]?\\d+)?(?:\\.[a-z0-9]+)?)/?",
             Pattern.CASE_INSENSITIVE);
-    private static final Set<String> MENU_FIELDS = Set.of(
-            "module", "modules", "column", "columns", "channel", "channels", "category", "categories",
-            "menu", "menus", "navigation", "children");
 
     public record ModuleLink(String label, String url, String evidence, boolean visited) {}
     public record Inspection(boolean hasModuleLinks, List<ModuleLink> links) {}
@@ -40,62 +34,20 @@ public final class ModuleTool {
                                      RuntimeContext context) {
         PageData page = NoticeSourceTool.requireSource(sourceId, context);
         Map<String, ModuleLink> links = new LinkedHashMap<>();
-        if (page.format() == Format.HTML) {
-            for (Element anchor : Jsoup.parse(page.body(), page.url().toString()).select("a[href]")) {
-                String href = anchor.attr("href").strip();
-                if (href.isEmpty() || isPageAnchor(href) || anchor.hasAttr("download")) {
-                    continue;
-                }
-                String label = anchor.text();
-                if (label.isBlank()) {
-                    label = anchor.hasAttr("aria-label") ? anchor.attr("aria-label") : anchor.attr("title");
-                }
-                String evidence = anchor.closest(NAVIGATION) == null ? "" : "链接位于导航、菜单或标题内";
-                // absUrl 会按 HTML 的 base 标签补全链接。
-                addCandidate(page.url(), anchor.absUrl("href"), label, evidence, context, links);
+        for (Element anchor : Jsoup.parse(page.body(), page.url().toString()).select("a[href]")) {
+            String href = anchor.attr("href").strip();
+            if (href.isEmpty() || isPageAnchor(href) || anchor.hasAttr("download")) {
+                continue;
             }
-        } else {
-            inspectJson(JsonNoticeTool.readDocument(page), "", page.baseUrl(), context, links);
+            String label = anchor.text();
+            if (label.isBlank()) {
+                label = anchor.hasAttr("aria-label") ? anchor.attr("aria-label") : anchor.attr("title");
+            }
+            String evidence = anchor.closest(NAVIGATION) == null ? "" : "链接位于导航、菜单或标题内";
+            // absUrl 会按 HTML 的 base 标签补全链接。
+            addCandidate(page.url(), anchor.absUrl("href"), label, evidence, context, links);
         }
         return new Inspection(!links.isEmpty(), List.copyOf(links.values()));
-    }
-
-    /** 输入 JSON 节点、所属字段和发起请求的页面地址，把含栏目证据的名称及网址加入结果。 */
-    private static void inspectJson(JsonNode node, String field, URI base, RuntimeContext context,
-                                    Map<String, ModuleLink> links) {
-        if (node == null || !node.isContainerNode()) {
-            return;
-        }
-        if (node.isArray()) {
-            for (JsonNode item : node) {
-                inspectJson(item, field, base, context, links);
-            }
-            return;
-        }
-        String href = firstText(node, "columnUrl", "channelUrl", "moduleUrl", "url", "href", "link", "path");
-        if (!href.isEmpty()) {
-            String label = firstText(node, "columnName", "channelName", "moduleName", "name", "title", "label", "text");
-            String evidence = "";
-            if (MENU_FIELDS.contains(field.toLowerCase(Locale.ROOT))) {
-                evidence = "链接来自 JSON 字段 " + field;
-            } else if (node.has("columnUrl") || node.has("channelUrl") || node.has("moduleUrl")
-                    || MENU_FIELDS.contains(node.path("type").asText().toLowerCase(Locale.ROOT))) {
-                evidence = "对象含栏目地址或栏目类型";
-            }
-            addCandidate(base, href, label, evidence, context, links);
-        }
-        node.fields().forEachRemaining(child -> inspectJson(child.getValue(), child.getKey(), base, context, links));
-    }
-
-    /** 输入 JSON 对象及按优先级排列的字段名，返回第一个非空文本；找不到时返回空字符串。 */
-    private static String firstText(JsonNode node, String... names) {
-        for (String name : names) {
-            String value = node.path(name).textValue();
-            if (value != null && !value.isBlank()) {
-                return value.strip();
-            }
-        }
-        return "";
     }
 
     /** 输入原始链接、名称及结构依据，补全网址、判断是否像栏目，并按网址保存第一次识别的结果。 */

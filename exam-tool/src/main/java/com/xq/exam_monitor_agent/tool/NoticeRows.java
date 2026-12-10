@@ -9,12 +9,13 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 
-/** 在一份响应内按原始行号记录解析结果，HTML 和 JSON 共用链接处理和计数规则。 */
+/** 在一份响应内按原始行号记录解析结果。 */
 final class NoticeRows {
     private final List<Notice> notices = new ArrayList<>();
     private final List<NoticeResult.Duplicate> duplicates = new ArrayList<>();
     private final List<NoticeResult.DateIssue> dateIssues = new ArrayList<>();
     private final Map<String, Integer> firstRows = new HashMap<>();
+    private final List<NoticeResult.Click> clicks = new ArrayList<>();
     private int matchedCount;
     private int emptyTitles;
     private int invalidLinks;
@@ -44,9 +45,14 @@ final class NoticeRows {
         notices.add(new Notice(title, link, date));
     }
 
+    /** 输入下一行的实际事件属性、标题及点击结果，保留其函数和参数用于核对或重采。 */
+    void recordClick(String title, String onclick, String url, String issue) {
+        clicks.add(new NoticeResult.Click(matchedCount + 1, title, onclick, url, issue));
+    }
+
     /** 输入栏目名和实际来源网址，返回这份响应的公告及行号统计。 */
     NoticeResult result(String module, URI sourceUrl) {
-        return new NoticeResult(module, sourceUrl, notices, matchedCount, emptyTitles, invalidLinks, duplicates, dateIssues);
+        return new NoticeResult(module, sourceUrl, notices, matchedCount, emptyTitles, invalidLinks, duplicates, dateIssues, clicks);
     }
 
     /** 输入基址和原始链接，返回规范化的 HTTP(S) 网址，无法使用的链接返回空字符串。 */

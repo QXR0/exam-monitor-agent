@@ -1,10 +1,9 @@
 package com.xq.exam_monitor_agent.tool;
 
-import com.fasterxml.jackson.databind.ObjectMapper;
 import com.xq.exam_monitor_agent.common.Notice;
 import com.xq.exam_monitor_agent.common.NoticeRecipe;
 import com.xq.exam_monitor_agent.common.NoticeResult;
-import org.jsoup.Jsoup;
+import com.xq.exam_monitor_agent.tool.BrowserPageTool.PageData;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -21,7 +20,7 @@ class NoticeToolTest {
     private static final URI RECRUITMENT = URI.create("https://example.org/recruit/list.html");
     /** 输入样本、页面地址和配方，按浏览器 HTML 分支的读法返回解析结果。 */
     private static NoticeResult parse(String html, URI url, NoticeRecipe recipe) {
-        return HtmlNoticeTool.parse(recipe, Jsoup.parse(html, url.toString()), url);
+        return HtmlNoticeTool.extract(recipe, new PageData(url, url, List.of(), html)).getFirst();
     }
 
     private static String fixture(String name) throws IOException {
@@ -132,25 +131,10 @@ class NoticeToolTest {
     }
 
     @Test
-    void jsonUsesRowPointersAndKeepsThePagePathForQueryLinks() throws IOException {
-        String json = """
-                {"data":{"rows":[
-                    {"name":" 报名 ", "href":"?id=1","date":" 待定 "},
-                    {"name":"页内链接","href":"#top"},
-                    {"name":"无效地址","href":"http://"},
-                    {"name":" ", "href":"skip.html"},
-                    {"name":"面试","href":"2.html"}
-                ]}}
+    void rejectsRetiredJsonResponseRule() {
+        String recipe = """
+                {"module":"报名","json":{"items":"/data/rows","title":"/name","link":"/href","date":"/date"}}
                 """;
-        ObjectMapper mapper = new ObjectMapper();
-        NoticeRecipe recipe = new NoticeRecipe("报名", null, null,
-                new NoticeRecipe.JsonRule("/data/rows", "/name", "/href", "/date"));
-        NoticeResult result = JsonNoticeTool.parse(recipe, mapper.readTree(json), RECRUITMENT, RECRUITMENT);
-        assertEquals(List.of(new Notice("报名", RECRUITMENT + "?id=1", " 待定 "),
-                new Notice("面试", "https://example.org/recruit/2.html", "")), result.notices());
-        NoticeRecipe wrongPath = new NoticeRecipe("报名", null, null,
-                new NoticeRecipe.JsonRule("/data", "/name", "/href", null));
-        assertThrows(IllegalArgumentException.class,
-                () -> JsonNoticeTool.parse(wrongPath, mapper.readTree(json), RECRUITMENT, RECRUITMENT));
+        assertFalse(new RecipeValidationTool().validateRecipe(recipe).valid());
     }
 }

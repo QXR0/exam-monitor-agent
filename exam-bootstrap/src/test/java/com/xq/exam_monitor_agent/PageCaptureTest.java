@@ -37,7 +37,7 @@ class PageCaptureTest {
     }
 
     @Test
-    void readsCompressedHtmlAndPreservesRawJsonAfterRedirect() throws Exception {
+    void readsCompressedHtmlAndSkipsNonHtmlAfterRedirect() throws Exception {
         String html = "<meta charset='GBK'><style>p{color:red}</style><p style='color:red'>考试公告</p>";
         ByteArrayOutputStream compressed = new ByteArrayOutputStream();
         try (GZIPOutputStream gzip = new GZIPOutputStream(compressed)) {
@@ -59,15 +59,11 @@ class PageCaptureTest {
 
         PageData page = BrowserPageTool.capture(site.resolve("/list")).getFirst();
         assertEquals("考试公告", Jsoup.parse(page.body()).select("p").text());
-        PageData api = BrowserPageTool.capture(site.resolve("/old")).getFirst();
-        assertEquals(BrowserPageTool.Format.JSON, api.format());
-        assertEquals(json, api.body());
-        assertEquals(site.resolve("/api"), api.url());
-        assertEquals(api.url(), api.baseUrl());
+        assertTrue(BrowserPageTool.capture(site.resolve("/old")).isEmpty());
     }
 
     @Test
-    void browserReturnsRenderedFramesThenTheirJson() {
+    void browserReturnsDomRenderedFromFrameJson() {
         String main = "<iframe src='/column/list'></iframe>";
         String column = """
                 <ul id="notices"></ul>
@@ -83,15 +79,13 @@ class PageCaptureTest {
         server.createContext("/api/list", exchange -> send(exchange, "application/json", json.getBytes(StandardCharsets.UTF_8)));
 
         List<PageData> pages = BrowserPageTool.capture(site.resolve("/home"));
-        assertEquals(3, pages.size());
+        assertEquals(2, pages.size());
         assertEquals(site.resolve("/home"), pages.get(0).url());
         PageData frame = pages.get(1);
         assertEquals(site.resolve("/column/list"), frame.url());
         assertTrue(frame.body().contains("<ul id=\"notices\">面试安排</ul>"));
-        PageData api = pages.get(2);
-        assertEquals(site.resolve("/api/list"), api.url());
-        assertEquals(frame.url(), api.baseUrl());
-        assertEquals(json, api.body());
+        assertEquals(site.resolve("/home"), frame.entryUrl());
+        assertEquals(List.of(0), frame.framePath());
     }
 
     private static void send(HttpExchange exchange, String type, byte[] body) throws IOException {

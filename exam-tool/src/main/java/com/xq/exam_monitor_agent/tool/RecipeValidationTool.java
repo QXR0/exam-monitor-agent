@@ -3,7 +3,6 @@ package com.xq.exam_monitor_agent.tool;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.StreamReadFeature;
 import com.fasterxml.jackson.databind.DeserializationFeature;
-import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.MapperFeature;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.cfg.CoercionAction;
@@ -21,7 +20,6 @@ import java.time.format.ResolverStyle;
 import java.time.temporal.ChronoField;
 import java.util.List;
 import java.util.Locale;
-import org.jsoup.nodes.Document;
 import org.jsoup.select.QueryParser;
 
 public final class RecipeValidationTool {
@@ -45,7 +43,7 @@ public final class RecipeValidationTool {
     }
 
     /** 输入候选配方 JSON，返回是否通过以及具体原因，供 Agent 修改后再次提交。 */
-    @Tool(name = "validateRecipe", description = "检查一份栏目配方的字段、CSS 选择器、JSON Pointer 和日期格式，返回 valid 和原因")
+    @Tool(name = "validateRecipe", description = "检查一份栏目配方的栏目、CSS 选择器、链接读取方式和日期格式，返回 valid 和原因")
     public Validation validateRecipe(@ToolParam(name = "recipeJson", description = "完整的栏目配方 JSON 字符串") String recipeJson) {
         try {
             readRecipe(recipeJson);
@@ -74,26 +72,23 @@ public final class RecipeValidationTool {
         if (recipe == null) {
             throw new IllegalArgumentException("配方不能为空");
         }
-        validateName(recipe.module(), "module");
+        NoticeRecipe.ModuleRule module = recipe.moduleRule();
+        if (module == null) {
+            validateName(recipe.module(), "module 或 moduleRule");
+        } else {
+            if (recipe.module() != null) {
+                throw new IllegalArgumentException("module 和 moduleRule 只能填写一种");
+            }
+            validateSelector(module.selector(), "moduleRule.selector");
+            validateSelector(module.nameSelector(), "moduleRule.nameSelector");
+        }
         if (recipe.sourceUrl() != null && !isHttpUrl(recipe.sourceUrl())) {
             throw new IllegalArgumentException("sourceUrl 需要完整的 HTTP(S) 地址");
         }
-        // 两种规则都缺失或都填写时，无法确定该用哪种解析方式。
-        if ((recipe.html() == null) == (recipe.json() == null)) {
-            throw new IllegalArgumentException("每个栏目需要 html 或 json 中的一种解析规则");
-        }
-        NoticeRecipe.JsonRule json = recipe.json();
-        if (json != null) {
-            validatePointer(json.items(), "json.items", true);
-            validatePointer(json.title(), "json.title", false);
-            validatePointer(json.link(), "json.link", false);
-            if (json.date() != null) {
-                validatePointer(json.date(), "json.date", false);
-            }
-            return;
-        }
-
         NoticeRecipe.HtmlRule list = recipe.html();
+        if (list == null) {
+            throw new IllegalArgumentException("请提供渲染页面的 html 规则");
+        }
         if (list.title() == null || list.link() == null) {
             throw new IllegalArgumentException("html.title 和 html.link 必填");
         }
@@ -110,12 +105,17 @@ public final class RecipeValidationTool {
             validateReadRule(rule, "title.read");
         }
 
-        // 链接必须能从 href 等属性读出地址。
+        // 普通属性保存网址，onclick 属性保存当前公告的点击函数与参数。
         NoticeRecipe.Link link = list.link();
         validateSelector(link.selector(), "link.selector");
         validateReadRule(link.read(), "link.read");
         if (link.read().attr() == null) {
             throw new IllegalArgumentException("link.read 需要指定链接属性");
+        }
+
+        if (link.function() != null && (!link.clicksElement() || !link.function().matches(
+                "[a-zA-Z_$][a-zA-Z0-9_$]*(?:\\.[a-zA-Z_$][a-zA-Z0-9_$]*)*"))) {
+            throw new IllegalArgumentException("link.function 仅用于 onclick，请填写函数名，例如 showArticleDetail");
         }
 
         NoticeRecipe.PublishedDate date = list.publishedDate();
@@ -133,27 +133,6 @@ public final class RecipeValidationTool {
         }
         for (String format : formats) {
             dateFormat(format);
-        }
-    }
-
-    /** 输入配方、实际来源和已经解码的正文，返回该正文是否包含配方指定的列表。 */
-    static boolean matches(NoticeRecipe recipe, URI sourceUrl, Document html, JsonNode json) {
-        if (recipe.sourceUrl() != null && !recipe.sourceUrl().equals(sourceUrl)) {
-            return false;
-        }
-        if (recipe.html() != null) {
-            return html != null && html.selectFirst(recipe.html().itemSelector()) != null;
-        }
-        return json != null && json.at(recipe.json().items()).isArray();
-    }
-
-    /** 输入 JSON Pointer 和字段名，校验路径写法。公告数组可以用空字符串指向文档根节点。 */
-    private static void validatePointer(String path, String field, boolean allowRoot) {
-        if (allowRoot && "".equals(path)) {
-            return;
-        }
-        if (path == null || !path.startsWith("/") || path.matches("(?s).*~(?![01]).*")) {
-            throw new IllegalArgumentException(field + " 需要有效的 JSON Pointer");
         }
     }
 

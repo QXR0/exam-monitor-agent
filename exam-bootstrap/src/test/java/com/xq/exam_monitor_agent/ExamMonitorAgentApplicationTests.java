@@ -24,6 +24,9 @@ class ExamMonitorAgentApplicationTests {
                 break;
             }
         }
+
+  
+
         assertTrue(foundHomePage, "应采集到报名首页的 HTML");
     }
 }
