@@ -10,7 +10,6 @@ import io.agentscope.core.tool.ToolParam;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Objects;
 import java.util.UUID;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Element;
@@ -19,6 +18,7 @@ import org.jsoup.nodes.Element;
 public final class NoticeSourceTool {
     private static final int PREVIEW_LIMIT = 4096;
     private final List<NoticeRecipe> configuredRecipes;
+    private final NoticePreview noticePreview;
 
     /** 一份渲染页面。Agent 看 preview 选来源，用 sourceId 试采。 */
     public record Source(String sourceId, URI url, Format format, String preview) {}
@@ -26,9 +26,22 @@ public final class NoticeSourceTool {
     /** 打开一次栏目得到的来源列表，以及调用方预先提供的配方。 */
     public record Capture(List<Source> sources, List<NoticeRecipe> configuredRecipes) {}
 
-    /** 输入候选配方，跳过空条目后保存副本供 Agent 查看。空列表表示需要根据原文编写配方。 */
+    /** 输入候选配方，创建供独立试采使用的工具。 */
     public NoticeSourceTool(List<NoticeRecipe> configuredRecipes) {
-        this.configuredRecipes = configuredRecipes.stream().filter(Objects::nonNull).toList();
+        this(configuredRecipes, null);
+    }
+
+    /** 输入候选配方和可选的前端试采记录，创建本次 Agent 使用的工具。 */
+    public NoticeSourceTool(List<NoticeRecipe> configuredRecipes, NoticePreview noticePreview) {
+        List<NoticeRecipe> recipes = new ArrayList<>();
+        // 跳过空条目，保留可以向 Agent 展示的候选配方。
+        for (NoticeRecipe noticeRecipe : configuredRecipes) {
+            if (noticeRecipe != null) {
+                recipes.add(noticeRecipe);
+            }
+        }
+        this.configuredRecipes = List.copyOf(recipes);
+        this.noticePreview = noticePreview;
     }
 
     /** 输入入口或下级模块网址，返回本次导航的来源预览和候选配方，记录已访问页面供后续遍历。 */
@@ -37,13 +50,17 @@ public final class NoticeSourceTool {
                                   RuntimeContext context) {
         List<Source> sources = new ArrayList<>();
         URI entry = URI.create(url);
-        List<PageData> pages = BrowserPageTool.capture(entry);
+        if (noticePreview != null && !noticePreview.GetEntryUrl().getHost().equalsIgnoreCase(entry.getHost())) {
+            throw new IllegalArgumentException("请使用当前入口网站的栏目地址");
+        }
+        List<PageData> pageDatas = BrowserPageTool.Capture(entry, noticePreview != null);
         context.put(ModuleTool.navigationUrl(entry, url), Boolean.class, true);
-        for (PageData page : pages) {
-            context.put(ModuleTool.navigationUrl(page.url(), page.url().toString()), Boolean.class, true);
+        // 将实际读取的各个页面保留在本次会话中，试采按来源编号取回完整 DOM。
+        for (PageData pageData : pageDatas) {
+            context.put(ModuleTool.navigationUrl(pageData.url(), pageData.url().toString()), Boolean.class, true);
             String sourceId = UUID.randomUUID().toString();
-            context.put(sourceId, PageData.class, page);
-            sources.add(new Source(sourceId, page.url(), page.format(), preview(page)));
+            context.put(sourceId, PageData.class, pageData);
+            sources.add(new Source(sourceId, pageData.url(), pageData.format(), preview(pageData)));
         }
         return new Capture(List.copyOf(sources), configuredRecipes);
     }
@@ -58,7 +75,11 @@ public final class NoticeSourceTool {
         if (recipe.sourceUrl() != null && !recipe.sourceUrl().equals(page.url())) {
             throw new IllegalArgumentException("配方 sourceUrl 为 " + recipe.sourceUrl() + "，所选来源为 " + page.url());
         }
-        return HtmlNoticeTool.extract(recipe, page);
+        List<NoticeResult> noticeResults = HtmlNoticeTool.Extract(recipe, page, noticePreview != null);
+        if (noticePreview != null) {
+            noticePreview.Record(page.entryUrl(), recipe, noticeResults);
+        }
+        return noticeResults;
     }
 
     /** 输入来源编号和本次运行的上下文，返回保存的完整响应；编号无效时提示重新选择来源。 */

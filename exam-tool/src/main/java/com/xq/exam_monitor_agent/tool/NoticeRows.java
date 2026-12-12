@@ -20,7 +20,7 @@ final class NoticeRows {
     private int emptyTitles;
     private int invalidLinks;
 
-    /** 输入一行的字段和补全链接的基址，记录公告及该行出现的问题。 */
+    /** 输入一行的字段、基址和日期诊断，记录公告及该行的问题，无返回值。 */
     void add(String title, URI baseUrl, String href, String date, boolean dateIssue) {
         matchedCount++;
         if (dateIssue) {
@@ -42,7 +42,12 @@ final class NoticeRows {
         if (firstRow != null) {
             duplicates.add(new NoticeResult.Duplicate(link, firstRow, matchedCount));
         }
-        notices.add(new Notice(title, link, date));
+        if (dateIssue) {
+            // 即使日期原文看起来像标准日期，只要配方解析失败，就只保留原文供试采诊断。
+            notices.add(new Notice(title, link, date, null));
+        } else {
+            notices.add(new Notice(title, link, date));
+        }
     }
 
     /** 输入下一行的实际事件属性、标题及点击结果，保留其函数和参数用于核对或重采。 */

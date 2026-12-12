@@ -1,0 +1,12 @@
+{
+  "moduleRule": {
+    "selector": ".content-block, div:has(> .list-block-title)",
+    "nameSelector": ".content-block-title > span, .list-block-title > span"
+  },
+  "html": {
+    "itemSelector": "ul.content-list > li:has(a[onclick^=showArticleDetail])",
+    "title": { "selector": "a", "read": [{ "attr": "title" }, { "text": true }] },
+    "link": { "selector": "a[onclick]", "read": { "attr": "onclick" }, "function": "showArticleDetail" },
+    "publishedDate": { "selector": "span", "read": { "text": true }, "formats": ["uuuu-MM-dd"] }
+  }
+}

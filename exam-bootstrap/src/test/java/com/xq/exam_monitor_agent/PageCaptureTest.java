@@ -1,12 +1,19 @@
 package com.xq.exam_monitor_agent;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpServer;
+import com.xq.exam_monitor_agent.common.Notice;
 import com.xq.exam_monitor_agent.tool.BrowserPageTool;
 import com.xq.exam_monitor_agent.tool.BrowserPageTool.PageData;
+import com.xq.exam_monitor_agent.tool.NoticeSourceTool;
+import com.xq.exam_monitor_agent.tool.NoticeSourceTool.Capture;
+import com.xq.exam_monitor_agent.tool.RecipeValidationTool;
+import io.agentscope.core.agent.RuntimeContext;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.InetSocketAddress;
@@ -86,6 +93,51 @@ class PageCaptureTest {
         assertTrue(frame.body().contains("<ul id=\"notices\">面试安排</ul>"));
         assertEquals(site.resolve("/home"), frame.entryUrl());
         assertEquals(List.of(0), frame.framePath());
+    }
+
+    @Test
+    void captureSourcesReturnsCleanPreviewsAndKeepsFullPagesForExtraction() {
+        URI home = site.resolve("/home");
+        URI column = site.resolve("/column");
+        String homeHtml = """
+                <title>内部标题</title><body><h1>考试栏目</h1>
+                <script>/* 脚本内容 */</script><style>h1 { color: red }</style>
+                <iframe src="/column"></iframe></body>
+                """;
+        String columnHtml = "<h2>报名栏目</h2><p>" + "充".repeat(5000)
+                + "</p><ul><li><a href='/detail'>报名公告</a></li></ul>";
+        server.createContext("/home", exchange -> send(exchange, "text/html; charset=UTF-8", homeHtml.getBytes(StandardCharsets.UTF_8)));
+        server.createContext("/column", exchange -> send(exchange, "text/html; charset=UTF-8", columnHtml.getBytes(StandardCharsets.UTF_8)));
+
+        String recipeJson = """
+                {"module":"报名栏目","html":{"itemSelector":"li","title":{"selector":"a","read":[{"text":true}]},
+                "link":{"selector":"a","read":{"attr":"href"}}}}
+                """;
+        var recipes = List.of(RecipeValidationTool.readRecipe(recipeJson));
+        NoticeSourceTool tool = new NoticeSourceTool(recipes);
+        RuntimeContext context = RuntimeContext.builder().sessionId("capture-sources-test").build();
+        Capture capture = tool.captureSources(home.toString(), context);
+
+        assertEquals(recipes, capture.configuredRecipes());
+        assertEquals(2, capture.sources().size());
+        var main = capture.sources().getFirst();
+        var frame = capture.sources().get(1);
+        assertEquals(home, main.url());
+        assertEquals(column, frame.url());
+        assertEquals(BrowserPageTool.Format.HTML, main.format());
+        assertEquals(BrowserPageTool.Format.HTML, frame.format());
+        assertNotEquals(main.sourceId(), frame.sourceId());
+        assertEquals("考试栏目", Jsoup.parse(main.preview()).select("h1").text());
+        assertTrue(Jsoup.parse(main.preview()).select("title, script, style").isEmpty());
+        assertEquals(home, context.get(main.sourceId(), PageData.class).url());
+        assertEquals(Boolean.TRUE, context.get(home.toString(), Boolean.class));
+        assertEquals(Boolean.TRUE, context.get(column.toString(), Boolean.class));
+
+        assertTrue(frame.preview().contains("报名栏目"));
+        assertTrue(frame.preview().endsWith("…（预览已截断）"));
+        assertFalse(frame.preview().contains("报名公告"));
+        var result = tool.extractNotices(frame.sourceId(), recipeJson, context);
+        assertEquals(List.of(new Notice("报名公告", site.resolve("/detail").toString(), "")), result.getFirst().notices());
     }
 
     private static void send(HttpExchange exchange, String type, byte[] body) throws IOException {

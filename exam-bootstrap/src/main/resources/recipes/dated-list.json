@@ -1,0 +1,16 @@
+{
+  "moduleRule": {
+    "selector": "body, section:has(> h2), section:has(> h3), div:has(> h2), div:has(> h3)",
+    "nameSelector": "h2, h3, h1"
+  },
+  "html": {
+    "itemSelector": "li:has(a[href]):has(time,span,.date,.time):matches(\\d{4}[-./年]\\d{1,2}[-./月]\\d{1,2}), tr:has(a[href]):matches(\\d{4}[-./年]\\d{1,2}[-./月]\\d{1,2})",
+    "title": { "selector": "a[href]", "read": [{ "attr": "title" }, { "text": true }] },
+    "link": { "selector": "a[href]", "read": { "attr": "href" } },
+    "publishedDate": {
+      "selector": "time, .date, .time, span:matchesOwn(\\d{4}[-./年]), td:matchesOwn(\\d{4}[-./年])",
+      "read": { "text": true },
+      "formats": ["uuuu-M-d", "uuuu/M/d", "uuuu.M.d", "uuuu年M月d日"]
+    }
+  }
+}

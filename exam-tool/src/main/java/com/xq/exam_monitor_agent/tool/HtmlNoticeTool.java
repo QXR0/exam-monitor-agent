@@ -15,204 +15,311 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.regex.Pattern;
 import org.jsoup.Jsoup;
 import org.jsoup.nodes.Document;
 import org.jsoup.nodes.Element;
 
+/** 从网页快照中逐栏目提取公告。详情链接需要点击时，交给 Playwright 打开。 */
 final class HtmlNoticeTool {
+    private static final int CLICK_TIMEOUT_MS = 5_000;
+
     private HtmlNoticeTool() {}
 
-    /** 输入配方和来源快照，按 DOM 栏目逐块返回结果；只有 onclick 规则需要活动浏览器。 */
-    static List<NoticeResult> extract(NoticeRecipe recipe, PageData source) {
-        if (recipe.html().link().clicksElement()) {
-            return BrowserPageTool.withPage(source.entryUrl(), page -> extract(recipe, source, page));
-        }
-        return extract(recipe, source, null);
+    /** 输入配方和网页快照，返回各栏目的公告及诊断。点击链接时由浏览器工具打开并关闭页面。 */
+    static List<NoticeResult> Extract(NoticeRecipe noticeRecipe, PageData pageData) {
+        return Extract(noticeRecipe, pageData, false);
     }
 
-    /** 输入快照、可选的活动页面和栏目规则，返回每个区块自己的名称、公告和诊断。 */
-    static List<NoticeResult> extract(NoticeRecipe recipe, PageData source, Page page) {
-        Document dom = Jsoup.parse(source.body(), source.url().toString());
-        NoticeRecipe.ModuleRule module = recipe.moduleRule();
-        if (module == null) {
-            return List.of(parseModule(recipe, dom, recipe.module(), source, page));
+    /** 输入配方、网页快照和是否限制为公网，返回各栏目的公告和诊断。 */
+    static List<NoticeResult> Extract(NoticeRecipe noticeRecipe, PageData pageData, boolean publicOnly) {
+        if (!noticeRecipe.html().link().clicksElement()) {
+            return Extract(noticeRecipe, pageData, null);
         }
-        List<NoticeResult> results = new ArrayList<>();
-        for (Element block : dom.select(module.selector())) {
-            String name = "";
-            for (Element heading : block.select(module.nameSelector())) {
-                if (heading.closest(module.selector()) == block) {
-                    name = heading.text().strip();
-                    break;
-                }
+
+        // WithPage 打开入口后会调用 apply，把可以点击的页面传进来。
+        return BrowserPageTool.WithPage(pageData.entryUrl(), publicOnly, new Function<Page, List<NoticeResult>>() {
+            /** 输入已打开的页面，返回本次快照的栏目结果。 */
+            @Override
+            public List<NoticeResult> apply(Page page) {
+                return Extract(noticeRecipe, pageData, page);
             }
-            results.add(parseModule(recipe, block, name, source, page));
-        }
-        return List.copyOf(results);
+        });
     }
 
-    /** 输入单个栏目及其名称、原始快照和点击用的页面，返回该栏目内的公告及行级诊断。 */
-    private static NoticeResult parseModule(NoticeRecipe recipe, Element block, String name, PageData source, Page page) {
-        NoticeRecipe.HtmlRule list = recipe.html();
-        NoticeRecipe.Title titleRule = list.title();
-        NoticeRecipe.Link linkRule = list.link();
-        NoticeRecipe.PublishedDate dateRule = list.publishedDate();
-        List<DateTimeFormatter> formats = new ArrayList<>();
+    /** 输入配方、快照和点击用的页面，返回每个栏目的采集结果。直接读取链接时 page 可以为空。 */
+    static List<NoticeResult> Extract(NoticeRecipe noticeRecipe, PageData pageData, Page page) {
+        Document document = Jsoup.parse(pageData.body(), pageData.url().toString());
+        NoticeRecipe.ModuleRule moduleRule = noticeRecipe.moduleRule();
+        if (moduleRule == null) {
+            // 配方指定了固定栏目名，整份网页就是一个栏目。
+            NoticeResult noticeResult = ReadModule(noticeRecipe, document, noticeRecipe.module(), pageData, page);
+            return List.of(noticeResult);
+        }
+
+        List<NoticeResult> noticeResults = new ArrayList<>();
+        // 网页上可能有多个栏目，按页面顺序分别读取。
+        for (Element moduleElement : document.select(moduleRule.selector())) {
+            String moduleName = ReadModuleName(moduleElement, moduleRule);
+            NoticeResult noticeResult = ReadModule(noticeRecipe, moduleElement, moduleName, pageData, page);
+            noticeResults.add(noticeResult);
+        }
+        return List.copyOf(noticeResults);
+    }
+
+    /** 输入栏目元素和栏目规则，返回属于该栏目的第一个标题。找不到时返回空字符串。 */
+    private static String ReadModuleName(Element moduleElement, NoticeRecipe.ModuleRule moduleRule) {
+        // 栏目可能互相嵌套，只取最近的所属栏目为当前栏目的标题。
+        for (Element heading : moduleElement.select(moduleRule.nameSelector())) {
+            if (heading.closest(moduleRule.selector()) == moduleElement) {
+                return heading.text().strip();
+            }
+        }
+        return "";
+    }
+
+    /** 输入栏目名称、元素、配方和页面来源，返回这个栏目的公告以及每行遇到的问题。 */
+    private static NoticeResult ReadModule(NoticeRecipe noticeRecipe, Element moduleElement, String moduleName,
+                                          PageData pageData, Page page) {
+        NoticeRecipe.HtmlRule htmlRule = noticeRecipe.html();
+        NoticeRecipe.ModuleRule moduleRule = noticeRecipe.moduleRule();
+        List<DateTimeFormatter> dateFormats = new ArrayList<>();
+        NoticeRecipe.PublishedDate dateRule = htmlRule.publishedDate();
         if (dateRule != null && dateRule.formats() != null) {
+            // 同一栏目的公告共用日期格式，提前按配方顺序准备好。
             for (String pattern : dateRule.formats()) {
-                formats.add(RecipeValidationTool.dateFormat(pattern));
+                dateFormats.add(RecipeValidationTool.dateFormat(pattern));
             }
         }
 
-        NoticeRows notices = new NoticeRows();
-        for (Element row : block.select(list.itemSelector())) {
-            if (recipe.moduleRule() != null && row.closest(recipe.moduleRule().selector()) != block) {
-                continue; // 嵌套的子栏目有自己的标题和公告。
+        NoticeRows noticeRows = new NoticeRows();
+        // 每行对应一条公告。子栏目的行由子栏目自己处理，以免在父栏目中重复计数。
+        for (Element row : moduleElement.select(htmlRule.itemSelector())) {
+            if (moduleRule != null && row.closest(moduleRule.selector()) != moduleElement) {
+                continue;
             }
-            Element titleElement = row.selectFirst(titleRule.selector());
-            String title = "";
-            // 按配方顺序尝试，例如先读 title 属性，属性为空再读链接文字。
-            for (NoticeRecipe.Read rule : titleRule.read()) {
-                title = readValue(titleElement, rule);
-                if (!title.isEmpty()) {
-                    break;
-                }
-            }
-            Element linkElement = row.selectFirst(linkRule.selector());
-            String href = readValue(linkElement, linkRule.read());
-            if (linkRule.clicksElement()) {
-                String handler = linkElement == null ? "" : linkElement.attr("onclick");
-                String issue = "";
-                href = "";
-                try {
-                    if (title.isBlank() || handler.isBlank()) {
-                        throw new IllegalStateException("缺少标题或 onclick");
-                    }
-                    if (linkRule.function() != null && !Pattern.compile("^(?:return\\s+)?"
-                            + Pattern.quote(linkRule.function()) + "\\s*\\(").matcher(handler.stripLeading()).find()) {
-                        throw new IllegalStateException("onclick 与配方指定的函数名不匹配");
-                    }
-                    href = clickedUrl(source, page, linkElement, handler);
-                } catch (TimeoutError timeout) {
-                    issue = "等待定位、点击目标元素或加载详情页超时";
-                } catch (PlaywrightException | IllegalStateException error) {
-                    issue = error.getMessage();
-                }
-                notices.recordClick(title, handler, href, issue);
-            }
-            String date = "";
-            boolean dateIssue = false;
-            if (dateRule != null) {
-                Element dateElement = row.selectFirst(dateRule.selector());
-                date = readValue(dateElement, dateRule.read());
-                dateIssue = date.isEmpty() || !formats.isEmpty();
-                for (DateTimeFormatter format : formats) {
-                    try {
-                        date = LocalDate.parse(date, format).toString();
-                        dateIssue = false;
-                        break;
-                    } catch (DateTimeParseException ignored) {
-                        // 继续尝试栏目配置的下一种格式。都失败时保留日期原文和行号。
-                    }
-                }
-            }
-            notices.add(title, source.url(), href, date, dateIssue);
+            String title = ReadTitle(row, htmlRule.title());
+            String link = ReadLink(row, htmlRule.link(), title, pageData, page, noticeRows);
+            ParsedDate date = ReadPublishedDate(row, dateRule, dateFormats);
+            noticeRows.add(title, pageData.url(), link, date.value(), date.hasIssue());
         }
-        return notices.result(name, source.url());
+        return noticeRows.result(moduleName, pageData.url());
     }
 
-    /** 输入来源、活动页面和快照中的点击目标，触发该行原有事件，返回弹窗、当前页或框架的实际详情网址。 */
-    private static String clickedUrl(PageData source, Page page, Element element, String handler) {
-        // 上一次点击可能已在当前页或 iframe 内跳转。重新打开原入口，恢复列表及其脚本环境。
-        Frame frame = source.findFrame(page);
-        if (frame == null) {
-            BrowserPageTool.navigate(page, source.entryUrl());
-            frame = source.findFrame(page);
-        }
-        if (frame == null) {
-            throw new IllegalStateException("重新打开入口后未找到原栏目框架");
-        }
-        Frame listFrame = frame;
-        String listUrl = listFrame.url();
-        String topUrl = page.url();
-        // 参数全部取自该行真实的 onclick。即使列表次序改变，也不按旧行号点击另一篇公告。
-        String quoted = handler.replace("\\", "\\\\").replace("\"", "\\\"")
-                .replace("\r", "\\d ").replace("\n", "\\a ").replace("\f", "\\c ");
-        Locator target = frame.locator("[onclick=\"" + quoted + "\"]");
-        if (target.count() > 1) {
-            target = target.and(frame.locator(element.cssSelector()));
-            if (target.count() != 1 || !element.text().equals(target.innerText().strip().replaceAll("\\s+", " "))) {
-                throw new IllegalStateException("多个元素具有相同 onclick，无法确认原公告");
+    /** 输入公告行和标题规则，返回第一个有内容的标题。全部读空时返回空字符串。 */
+    private static String ReadTitle(Element row, NoticeRecipe.Title titleRule) {
+        Element titleElement = row.selectFirst(titleRule.selector());
+        // 按配方顺序尝试，例如先读 title 属性，属性为空再读链接文字。
+        for (NoticeRecipe.Read readRule : titleRule.read()) {
+            String title = ReadValue(titleElement, readRule);
+            if (!title.isEmpty()) {
+                return title;
             }
         }
-        List<Page> popups = new ArrayList<>();
-        Consumer<Page> trackPopup = popups::add;
-        page.onPopup(trackPopup);
-        boolean resolved = false;
+        return "";
+    }
+
+    /** 输入公告行、链接规则、标题和浏览器来源，返回链接。需要点击时把结果记入 noticeRows，失败时返回空字符串。 */
+    private static String ReadLink(Element row, NoticeRecipe.Link linkRule, String title,
+                                   PageData pageData, Page page, NoticeRows noticeRows) {
+        Element linkElement = row.selectFirst(linkRule.selector());
+        if (!linkRule.clicksElement()) {
+            return ReadValue(linkElement, linkRule.read());
+        }
+
+        String onclick = "";
+        if (linkElement != null) {
+            onclick = linkElement.attr("onclick");
+        }
+        String detailUrl = "";
+        String issue = "";
         try {
-            target.click(new Locator.ClickOptions().setTimeout(5_000));
+            if (title.isBlank() || onclick.isBlank()) {
+                throw new IllegalStateException("缺少标题或 onclick");
+            }
+            if (linkRule.function() != null) {
+                // 例如配方填写 openNotice 时，网页可以写 openNotice(42) 或 return openNotice(42)。
+                String functionPattern = "^(?:return\\s+)?" + Pattern.quote(linkRule.function()) + "\\s*\\(";
+                if (!Pattern.compile(functionPattern).matcher(onclick.stripLeading()).find()) {
+                    throw new IllegalStateException("onclick 与配方指定的函数名不匹配");
+                }
+            }
+            detailUrl = ClickForDetailUrl(pageData, page, linkElement, onclick);
+        } catch (TimeoutError timeout) {
+            issue = "等待定位、点击目标元素或加载详情页超时";
+        } catch (PlaywrightException | IllegalStateException error) {
+            issue = error.getMessage();
+        }
+        noticeRows.recordClick(title, onclick, detailUrl, issue);
+        return detailUrl;
+    }
+
+    /** value 是公告中保存的日期，hasIssue 表示这一行需要记入日期诊断。 */
+    private record ParsedDate(String value, boolean hasIssue) {}
+
+    /** 输入公告行、可选日期规则和格式，返回日期及诊断标记。配置的格式都不匹配时保留原文。 */
+    private static ParsedDate ReadPublishedDate(Element row, NoticeRecipe.PublishedDate dateRule,
+                                               List<DateTimeFormatter> dateFormats) {
+        if (dateRule == null) {
+            return new ParsedDate("", false);
+        }
+        Element dateElement = row.selectFirst(dateRule.selector());
+        String rawDate = ReadValue(dateElement, dateRule.read());
+        if (rawDate.isEmpty()) {
+            return new ParsedDate("", true);
+        }
+        if (dateFormats.isEmpty()) {
+            return new ParsedDate(rawDate, false);
+        }
+        // 一个栏目可能混用多种日期格式，用第一个匹配的格式转成年-月-日。
+        for (DateTimeFormatter dateFormat : dateFormats) {
             try {
-                page.waitForCondition(() -> destination(page, listFrame, popups, topUrl, listUrl) != null,
-                        new Page.WaitForConditionOptions().setTimeout(5_000));
-            } catch (TimeoutError noNavigation) {
-                throw new IllegalStateException("已点击，未观察到独立的 HTTP(S) 详情网址", noNavigation);
+                LocalDate publishedDate = LocalDate.parse(rawDate, dateFormat);
+                return new ParsedDate(publishedDate.toString(), false);
+            } catch (DateTimeParseException ignored) {
+                // 当前格式不匹配，继续尝试下一种。
             }
-            Frame detail = destination(page, listFrame, popups, topUrl, listUrl);
-            if (detail == null) {
-                throw new IllegalStateException("详情页已关闭");
+        }
+        return new ParsedDate(rawDate, true);
+    }
+
+    /** 输入网页元素和读取规则，返回去掉首尾空白的文字或属性值。没有匹配元素时返回空字符串。 */
+    private static String ReadValue(Element element, NoticeRecipe.Read readRule) {
+        if (element == null) {
+            return "";
+        }
+        if (readRule.attr() == null) {
+            return element.text().strip();
+        }
+        return element.attr(readRule.attr()).strip();
+    }
+
+    /** 输入快照、活动页面和原公告的点击元素及事件，返回实际打开的详情网址。无法确定网址时抛出异常。 */
+    private static String ClickForDetailUrl(PageData pageData, Page page, Element linkElement, String onclick) {
+        Frame listFrame = pageData.findFrame(page);
+        if (listFrame == null) {
+            // 上一条公告可能在原页面打开，先重新打开入口，找回列表。
+            BrowserPageTool.navigate(page, pageData.entryUrl());
+            listFrame = pageData.findFrame(page);
+            if (listFrame == null) {
+                throw new IllegalStateException("重新打开入口后未找到原栏目框架");
             }
-            detail.waitForLoadState(LoadState.DOMCONTENTLOADED, new Frame.WaitForLoadStateOptions().setTimeout(5_000));
-            String url = detail.url();
-            if (!changedUrl(topUrl, url) || !changedUrl(listUrl, url)) {
+        }
+        String originalPageUrl = page.url();
+        String originalListUrl = listFrame.url();
+        Locator clickTarget = FindClickTarget(listFrame, linkElement, onclick);
+
+        List<Page> popups = new ArrayList<>();
+        Consumer<Page> popupListener = new Consumer<Page>() {
+            /** 浏览器每打开一个弹窗就传入它，将它保存到本次点击的列表，无返回值。 */
+            @Override
+            public void accept(Page popup) {
+                popups.add(popup);
+            }
+        };
+        page.onPopup(popupListener);
+        boolean foundDetailUrl = false;
+        try {
+            clickTarget.click(new Locator.ClickOptions().setTimeout(CLICK_TIMEOUT_MS));
+            Frame detailFrame = WaitForDetailFrame(page, listFrame, popups, originalPageUrl, originalListUrl);
+            detailFrame.waitForLoadState(LoadState.DOMCONTENTLOADED,
+                    new Frame.WaitForLoadStateOptions().setTimeout(CLICK_TIMEOUT_MS));
+            String detailUrl = detailFrame.url();
+            if (!HasUrlChanged(originalPageUrl, detailUrl) || !HasUrlChanged(originalListUrl, detailUrl)) {
                 throw new IllegalStateException("点击后未得到独立详情网址");
             }
-            resolved = true;
-            return url;
+            foundDetailUrl = true;
+            return detailUrl;
         } finally {
-            page.offPopup(trackPopup);
+            page.offPopup(popupListener);
+            // 本次点击可能打开多个弹窗，逐个关闭，方便继续采集下一行。
             for (Page popup : popups) {
                 if (!popup.isClosed()) {
                     popup.close();
                 }
             }
-            if (!resolved && !page.isClosed()) {
-                // 页内弹层可能遮挡下一行，失败后重开列表，使后续公告仍能点击。
-                BrowserPageTool.navigate(page, source.entryUrl());
+            if (!foundDetailUrl && !page.isClosed()) {
+                // 点击失败后可能留下遮挡列表的弹层，重新打开入口再处理下一条。
+                BrowserPageTool.navigate(page, pageData.entryUrl());
             }
         }
     }
 
-    /** 输入点击前的网址及当前各页面，返回已经导航到详情地址的框架，等待期间返回 null。 */
-    private static Frame destination(Page page, Frame frame, List<Page> popups, String topUrl, String listUrl) {
+    /** 输入活动列表、快照中的链接元素和 onclick 原文，返回浏览器中对应的点击目标。 */
+    private static Locator FindClickTarget(Frame listFrame, Element linkElement, String onclick) {
+        // 将引号、反斜杠和换行转义为 CSS 属性选择器可识别的写法，保留实际函数和参数。
+        String escapedOnclick = onclick.replace("\\", "\\\\").replace("\"", "\\\"")
+                .replace("\r", "\\d ").replace("\n", "\\a ").replace("\f", "\\c ");
+        Locator clickTarget = listFrame.locator("[onclick=\"" + escapedOnclick + "\"]");
+        if (clickTarget.count() > 1) {
+            // 多条公告可能用相同的 onclick。再按元素位置和文字核对，避免点错。
+            clickTarget = clickTarget.and(listFrame.locator(linkElement.cssSelector()));
+            if (clickTarget.count() != 1) {
+                throw new IllegalStateException("多个元素具有相同 onclick，无法确认原公告");
+            }
+            String targetText = clickTarget.innerText().strip().replaceAll("\\s+", " ");
+            if (!linkElement.text().equals(targetText)) {
+                throw new IllegalStateException("多个元素具有相同 onclick，无法确认原公告");
+            }
+        }
+        return clickTarget;
+    }
+
+    /** 输入可能发生跳转的页面、弹窗和点击前的网址，等待并返回详情框架。超时或详情已关闭时抛出异常。 */
+    private static Frame WaitForDetailFrame(Page page, Frame listFrame, List<Page> popups,
+                                            String originalPageUrl, String originalListUrl) {
+        BooleanSupplier detailIsOpen = new BooleanSupplier() {
+            /** 无参数。Playwright 在等待时调用，找到详情页就返回 true。 */
+            @Override
+            public boolean getAsBoolean() {
+                return FindDetailFrame(page, listFrame, popups, originalPageUrl, originalListUrl) != null;
+            }
+        };
+        try {
+            page.waitForCondition(detailIsOpen, new Page.WaitForConditionOptions().setTimeout(CLICK_TIMEOUT_MS));
+        } catch (TimeoutError timeout) {
+            throw new IllegalStateException("已点击，未观察到独立的 HTTP(S) 详情网址", timeout);
+        }
+        Frame detailFrame = FindDetailFrame(page, listFrame, popups, originalPageUrl, originalListUrl);
+        if (detailFrame == null) {
+            throw new IllegalStateException("详情页已关闭");
+        }
+        return detailFrame;
+    }
+
+    /** 输入当前页面、列表框架、已打开的弹窗及点击前的网址，返回跳转后的详情框架，尚未出现时返回 null。 */
+    private static Frame FindDetailFrame(Page page, Frame listFrame, List<Page> popups,
+                                        String originalPageUrl, String originalListUrl) {
+        // 先检查弹窗。弹窗打开时可能短暂停在空白页，等网址变为详情地址后再使用。
         for (Page popup : popups) {
-            if (!popup.isClosed() && changedUrl(listUrl, popup.url()) && changedUrl(topUrl, popup.url())) {
+            if (!popup.isClosed() && HasUrlChanged(originalListUrl, popup.url())
+                    && HasUrlChanged(originalPageUrl, popup.url())) {
                 return popup.mainFrame();
             }
         }
-        if (changedUrl(topUrl, page.url())) {
+        if (HasUrlChanged(originalPageUrl, page.url())) {
             return page.mainFrame();
         }
-        return !frame.isDetached() && changedUrl(listUrl, frame.url()) ? frame : null;
+        if (!listFrame.isDetached() && HasUrlChanged(originalListUrl, listFrame.url())) {
+            return listFrame;
+        }
+        return null;
     }
 
-    /** 输入点击前后的地址，判断是否进入新的 HTTP(S) 页面或前端路由，忽略普通页内锚点。 */
-    private static boolean changedUrl(String before, String after) {
-        if (before.equals(after) || !(after.startsWith("https://") || after.startsWith("http://"))) {
+    /** 输入跳转前后的网址，返回是否进入了另一个 HTTP(S) 地址。普通页内锚点不算跳转。 */
+    private static boolean HasUrlChanged(String originalUrl, String currentUrl) {
+        if (originalUrl.equals(currentUrl)) {
             return false;
         }
-        return !ModuleTool.navigationUrl(URI.create(before), before).equals(ModuleTool.navigationUrl(URI.create(before), after));
-    }
-
-    /** 输入匹配到的元素和读取规则，返回属性或正文。缺少元素时返回空字符串。 */
-    private static String readValue(Element element, NoticeRecipe.Read rule) {
-        if (element == null) {
-            return "";
+        if (!currentUrl.startsWith("http://") && !currentUrl.startsWith("https://")) {
+            return false;
         }
-        if (rule.attr() == null) {
-            return element.text().strip();
-        }
-        return element.attr(rule.attr()).strip();
+        URI baseUrl = URI.create(originalUrl);
+        String originalAddress = ModuleTool.navigationUrl(baseUrl, originalUrl);
+        String currentAddress = ModuleTool.navigationUrl(baseUrl, currentUrl);
+        return !originalAddress.equals(currentAddress);
     }
 }

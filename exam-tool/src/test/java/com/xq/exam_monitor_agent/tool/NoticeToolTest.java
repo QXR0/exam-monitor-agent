@@ -20,7 +20,7 @@ class NoticeToolTest {
     private static final URI RECRUITMENT = URI.create("https://example.org/recruit/list.html");
     /** 输入样本、页面地址和配方，按浏览器 HTML 分支的读法返回解析结果。 */
     private static NoticeResult parse(String html, URI url, NoticeRecipe recipe) {
-        return HtmlNoticeTool.extract(recipe, new PageData(url, url, List.of(), html)).getFirst();
+        return HtmlNoticeTool.Extract(recipe, new PageData(url, url, List.of(), html)).getFirst();
     }
 
     private static String fixture(String name) throws IOException {
